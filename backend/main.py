@@ -1,7 +1,7 @@
 import uvicorn
 from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.orm import Session
 
 from . import models, schemas, utils
@@ -11,12 +11,14 @@ from .seed_crops import seed_crops_if_empty
 from .seed_locations import seed_locations_if_empty
 from .routes import auth, prediction, dashboard, ml_routes, crops, locations
 
+
 # Create all database tables
 Base.metadata.create_all(bind=engine)
 
 
 def _ensure_prediction_location_columns():
-    """Safely add new location columns to existing SQLite predictions table if missing."""
+    """Safely add missing location columns to the predictions table."""
+
     new_cols = {
         "country": "VARCHAR DEFAULT 'India'",
         "state": "VARCHAR DEFAULT ''",
@@ -24,21 +26,33 @@ def _ensure_prediction_location_columns():
         "village": "VARCHAR DEFAULT ''",
         "water_availability": "VARCHAR DEFAULT 'Moderate'",
     }
-    with engine.connect() as conn:
-        res = conn.execute(text("PRAGMA table_info(predictions)"))
-        existing_cols = {row[1] for row in res.fetchall()}
+
+    inspector = inspect(engine)
+
+    existing_cols = {
+        column["name"]
+        for column in inspector.get_columns("predictions")
+    }
+
+    with engine.begin() as conn:
         for col, col_def in new_cols.items():
             if col not in existing_cols:
-                conn.execute(text(f"ALTER TABLE predictions ADD COLUMN {col} {col_def}"))
-        conn.commit()
+                conn.execute(
+                    text(
+                        f"ALTER TABLE predictions ADD COLUMN {col} {col_def}"
+                    )
+                )
 
 
+# Ensure prediction location columns exist
 _ensure_prediction_location_columns()
 
-# Seed 20 crops and 36 Indian States/UTs + 716 districts into SQLite on startup
+
+# Seed crops and Indian States/UTs + districts on startup
 with SessionLocal() as _db:
     seed_crops_if_empty(_db)
     seed_locations_if_empty(_db)
+
 
 app = FastAPI(
     title="FarmProfit API",
@@ -46,14 +60,20 @@ app = FastAPI(
     version="1.0.0",
 )
 
-# CORS – allow React dev server
+
+# CORS – allow React development server and deployed frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173", "*"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "https://farmprofit-frontend.vercel.app",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
 
 # Register routers
 app.include_router(auth.router, prefix="/auth", tags=["Authentication"])
@@ -71,7 +91,11 @@ def api_predict_endpoint(
     db: Session = Depends(get_db),
 ):
     """Location-aware profitability prediction endpoint."""
-    return prediction.create_prediction(pred=pred, current_user=current_user, db=db)
+    return prediction.create_prediction(
+        pred=pred,
+        current_user=current_user,
+        db=db,
+    )
 
 
 @app.get("/", tags=["Health"])
@@ -80,4 +104,9 @@ def health_check():
 
 
 if __name__ == "__main__":
-    uvicorn.run("backend.main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "backend.main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True,
+    )
